@@ -80,36 +80,54 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post('/api/files', async (req, res) => {
     try {
-      const fileData = insertFileSchema.parse(req.body);
+      console.log('Creating file with data:', req.body);
       
-      if (fileData.type === 'folder') {
-        const id = await fileService.createDirectory(fileData.name, fileData.parentId || null);
+      // Validate required fields manually
+      const { name, type, parentId, content } = req.body;
+      
+      if (!name || !type) {
+        return res.status(400).json({ error: 'Name and type are required' });
+      }
+      
+      if (type !== 'file' && type !== 'folder' && type !== 'notebook') {
+        return res.status(400).json({ error: 'Invalid file type. Must be file, folder, or notebook.' });
+      }
+      
+      if (type === 'folder') {
+        const id = await fileService.createDirectory(name, parentId || null);
         const file = await storage.getFile(id);
         broadcast({ type: 'file_created', data: file });
         res.json(file);
       } else {
         // For file creation, determine if it's a notebook or regular file
-        const isNotebook = fileData.name.endsWith('.py');
+        const isNotebook = name.endsWith('.py');
         const fileToCreate = {
-          ...fileData,
+          name,
           type: isNotebook ? 'notebook' : 'file',
-          content: fileData.content || '',
-          size: fileData.content ? fileData.content.length : 0,
-          mimeType: isNotebook ? 'text/x-python' : 'text/plain'
+          content: content || '',
+          parentId: parentId || null,
+          size: content ? content.length : 0,
+          mimeType: isNotebook ? 'text/x-python' : 'text/plain',
+          path: '', // Will be set by storage
         };
         
         const file = await storage.createFile(fileToCreate);
         
         // If it's a notebook, create a default cell
         if (isNotebook) {
-          await notebookService.createCell(file.id, 'code', '# Welcome to your new notebook\nprint("Hello, World!")');
+          try {
+            await notebookService.createCell(file.id, 'code', '# Welcome to your new notebook\nprint("Hello, World!")');
+          } catch (cellError) {
+            console.warn('Failed to create default cell:', cellError);
+          }
         }
         
         broadcast({ type: 'file_created', data: file });
         res.json(file);
       }
     } catch (error) {
-      res.status(400).json({ error: 'Invalid file data' });
+      console.error('File creation error:', error);
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid file data' });
     }
   });
 
@@ -189,35 +207,45 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post('/api/notebooks/:id/cells', async (req, res) => {
     try {
-      const cellData = insertNotebookCellSchema.parse({
-        ...req.body,
-        notebookId: req.params.id,
-      });
+      console.log('Creating cell with data:', req.body);
+      
+      // Validate required fields manually since the schema might be too strict
+      const { type, content = '', order, insertAfter } = req.body;
+      
+      if (!type || (type !== 'code' && type !== 'markdown' && type !== 'raw')) {
+        return res.status(400).json({ error: 'Invalid cell type. Must be code, markdown, or raw.' });
+      }
       
       let cell;
-      if (req.body.insertAfter !== undefined) {
+      if (insertAfter !== undefined) {
         cell = await notebookService.insertCellAt(
           req.params.id,
-          req.body.insertAfter,
-          cellData.type as 'code' | 'markdown' | 'raw',
-          cellData.content || ''
+          insertAfter,
+          type,
+          content
         );
       } else {
         cell = await notebookService.createCell(
           req.params.id,
-          cellData.type as 'code' | 'markdown' | 'raw',
-          cellData.content || '',
-          cellData.order
+          type,
+          content,
+          order
         );
       }
 
       // Update knowledge graph
-      await knowledgeGraphService.analyzeAndUpdateFromCell(cell);
+      try {
+        await knowledgeGraphService.analyzeAndUpdateFromCell(cell);
+      } catch (kgError) {
+        console.warn('Knowledge graph update failed:', kgError);
+        // Don't fail the whole request if knowledge graph fails
+      }
       
       broadcast({ type: 'cell_created', data: cell });
       res.json(cell);
     } catch (error) {
-      res.status(400).json({ error: 'Failed to create cell' });
+      console.error('Cell creation error:', error);
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create cell' });
     }
   });
 
@@ -407,30 +435,49 @@ export async function registerRoutes(app: Express): Promise<Server> {
                   action.payload.content,
                   action.payload.order
                 );
-                await knowledgeGraphService.analyzeAndUpdateFromCell(cell);
+                try {
+                  await knowledgeGraphService.analyzeAndUpdateFromCell(cell);
+                } catch (kgError) {
+                  console.warn('Knowledge graph update failed:', kgError);
+                }
                 broadcast({ type: 'agent_cell_created', data: cell });
                 
                 // Auto-execute code cells created by agent
                 if (cell.type === 'code') {
                   console.log('Auto-executing created cell:', cell.id);
-                  const result = await notebookService.executeCell(cell.id);
-                  broadcast({ type: 'agent_cell_executed', data: { cellId: cell.id, result } });
+                  try {
+                    const result = await notebookService.executeCell(cell.id);
+                    broadcast({ type: 'agent_cell_executed', data: { cellId: cell.id, result } });
+                  } catch (execError) {
+                    console.error('Failed to execute agent-created cell:', execError);
+                  }
                 }
                 break;
                 
               case 'execute_cell':
                 console.log('Executing cell:', action.payload.cellId);
-                const result = await notebookService.executeCell(action.payload.cellId);
-                broadcast({ type: 'agent_cell_executed', data: { cellId: action.payload.cellId, result } });
+                try {
+                  const result = await notebookService.executeCell(action.payload.cellId);
+                  broadcast({ type: 'agent_cell_executed', data: { cellId: action.payload.cellId, result } });
+                } catch (execError) {
+                  console.error('Failed to execute cell:', execError);
+                }
                 break;
                 
               case 'install_package':
                 console.log('Installing package:', action.payload.package);
-                const installCode = `!pip install ${action.payload.package}`;
-                const installCell = await notebookService.createCell(notebookId, 'code', installCode);
-                const packageResult = await notebookService.executeCell(installCell.id);
-                broadcast({ type: 'agent_package_installed', data: { package: action.payload.package, result: packageResult } });
+                try {
+                  const installCode = `!pip install ${action.payload.package}`;
+                  const installCell = await notebookService.createCell(notebookId, 'code', installCode);
+                  const packageResult = await notebookService.executeCell(installCell.id);
+                  broadcast({ type: 'agent_package_installed', data: { package: action.payload.package, result: packageResult } });
+                } catch (installError) {
+                  console.error('Failed to install package:', installError);
+                }
                 break;
+                
+              default:
+                console.warn('Unknown action type:', action.type);
             }
           } catch (actionError) {
             console.error('Failed to execute action:', actionError);

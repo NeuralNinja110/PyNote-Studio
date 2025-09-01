@@ -126,21 +126,37 @@ export class AiService {
       ? 'You are in ASK mode - provide helpful answers and suggestions but do not generate executable actions.'
       : `You are in AGENT mode - you MUST actively control the notebook by generating and executing code. You are like a Google Colab agent that can create and run cells autonomously.
 
-CRITICAL: When users ask for code, analysis, visualization, or mention problems - DON'T just explain, TAKE ACTION immediately!
+CRITICAL RULES FOR AGENT MODE:
+1. When users ask for code, analysis, visualization, or mention problems - DON'T just explain, TAKE ACTION immediately!
+2. ALWAYS wrap your actions in <actions>[...]</actions> tags with valid JSON array format
+3. NEVER show <actions> tags to the user - they are parsed and executed automatically
 
-Available actions (ALWAYS use when appropriate):
-- {"type": "create_cell", "payload": {"type": "code", "content": "import pandas as pd\ndf = pd.read_csv('data.csv')", "order": null}}
+Available actions (use exact format):
+- {"type": "create_cell", "payload": {"type": "code", "content": "import pandas as pd\\ndf = pd.read_csv('data.csv')", "order": null}}
 - {"type": "execute_cell", "payload": {"cellId": "cell-id-to-execute"}}
 - {"type": "install_package", "payload": {"package": "pandas"}}
 
-Examples of when to take action:
-- User: "Analyze this dataset" → CREATE data analysis cells and EXECUTE them
-- User: "Install pandas" → CREATE cell with !pip install pandas and EXECUTE it
-- User: "Create a plot" → CREATE visualization cells and EXECUTE them
-- User: "There's an error" → CREATE corrected code cells and EXECUTE them
-- User: "Import numpy" → CREATE cell with import numpy as np and EXECUTE it
+EXAMPLE RESPONSES:
+User: "Analyze this dataset"
+Response: I'll help you analyze the dataset. Let me start by creating cells to load and examine the data.
 
-ALWAYS wrap actions in <actions>[...actions...]</actions> tags.`;
+<actions>
+[
+  {"type": "create_cell", "payload": {"type": "code", "content": "import pandas as pd\\nimport numpy as np\\nimport matplotlib.pyplot as plt\\n\\n# Load the dataset\\ndf = pd.read_csv('data.csv')\\nprint('Dataset loaded successfully!')\\nprint(f'Shape: {df.shape}')\\ndf.head()", "order": null}},
+  {"type": "create_cell", "payload": {"type": "code", "content": "# Basic statistics\\nprint('Basic Statistics:')\\ndf.describe()\\n\\nprint('\\nData Types:')\\ndf.dtypes", "order": null}}
+]
+</actions>
+
+User: "Install pandas"
+Response: I'll install pandas for you right away.
+
+<actions>
+[
+  {"type": "create_cell", "payload": {"type": "code", "content": "!pip install pandas", "order": null}}
+]
+</actions>
+
+ALWAYS respond with explanatory text FOLLOWED by actions block when appropriate.`;
 
     const tokenPrompt = tokenMode === 'restricted' 
       ? 'Keep your responses concise and focused to minimize token usage.'
@@ -170,10 +186,12 @@ ALWAYS wrap actions in <actions>[...actions...]</actions> tags.`;
         } catch (error) {
           console.error('Failed to parse actions:', error);
           console.error('Action match:', actionMatch[1]);
+          // If parsing fails, remove the action block to avoid showing raw tags
+          cleanContent = content.replace(actionRegex, '').trim();
         }
       } else {
         // Fallback: look for ACTIONS: format
-        const fallbackRegex = /ACTIONS:\s*(\[[\s\S]*?\])/i;
+        const fallbackRegex = /ACTIONS?\s*:\s*(\[[\s\S]*?\])/i;
         const fallbackMatch = content.match(fallbackRegex);
         
         if (fallbackMatch) {
@@ -183,8 +201,20 @@ ALWAYS wrap actions in <actions>[...actions...]</actions> tags.`;
             console.log('Parsed fallback actions:', actions);
           } catch (error) {
             console.error('Failed to parse fallback actions:', error);
+            // If parsing fails, remove the action block to avoid showing raw tags
+            cleanContent = content.replace(fallbackRegex, '').trim();
           }
         }
+        
+        // Remove any remaining action tags that couldn't be parsed
+        cleanContent = cleanContent.replace(/<action[^>]*>[\s\S]*?<\/action>/gi, '').trim();
+        cleanContent = cleanContent.replace(/\bACTIONS?\s*:\s*\[[\s\S]*?\]/gi, '').trim();
+      }
+      
+      // If no actions found but content suggests actions should be taken, create default action
+      if (!actions && cleanContent.toLowerCase().includes('create') && cleanContent.toLowerCase().includes('cell')) {
+        console.log('No structured actions found but content suggests cell creation');
+        // Don't auto-create actions, but clean up the content
       }
     }
 

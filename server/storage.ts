@@ -199,10 +199,22 @@ export class MemStorage implements IStorage {
   async createFile(insertFile: InsertFile): Promise<File> {
     const id = randomUUID();
     const now = new Date();
+    
+    // Generate path if not provided
+    let filePath = insertFile.path;
+    if (!filePath) {
+      const parentPath = insertFile.parentId 
+        ? (await this.getFile(insertFile.parentId))?.path || '/' 
+        : '/';
+      filePath = parentPath === '/' 
+        ? `/${insertFile.name}` 
+        : `${parentPath}/${insertFile.name}`;
+    }
+    
     const file: File = {
       id,
       name: insertFile.name,
-      path: insertFile.path,
+      path: filePath,
       type: insertFile.type,
       content: insertFile.content || null,
       parentId: insertFile.parentId || null,
